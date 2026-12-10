@@ -127,25 +127,45 @@ async function startBot() {
         if (!msg?.message || msg.key.fromMe) return;
 
         const sender = msg.key.remoteJid;
+        const isGroup = sender.endsWith('@g.us');
+
+        const contextInfo =
+            msg.message?.extendedTextMessage?.contextInfo ||
+            msg.message?.imageMessage?.contextInfo ||
+            msg.message?.videoMessage?.contextInfo ||
+            {};
+
+        const directImageMsg = msg.message?.imageMessage;
+        const quotedImageMsg = contextInfo.quotedMessage?.imageMessage;
+        const activeImageMsg = directImageMsg || quotedImageMsg || null;
+
+        // Objek pesan yang siap diunduh oleh downloadMediaMessage (baik foto baru maupun foto yang di-reply)
+        const downloadableImageMessage = directImageMsg
+            ? msg
+            : quotedImageMsg
+              ? {
+                    key: {
+                        remoteJid: sender,
+                        fromMe: false,
+                        id: contextInfo.stanzaId || msg.key.id,
+                        ...(isGroup && contextInfo.participant
+                            ? { participant: contextInfo.participant }
+                            : {}),
+                    },
+                    message: { imageMessage: quotedImageMsg },
+                }
+              : null;
+
         const text =
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text ||
             msg.message.imageMessage?.caption ||
             msg.message.videoMessage?.caption ||
             '';
-        const imageMsg = msg.message?.imageMessage;
 
-        if (!text.trim() && !imageMsg) return;
-
-        const isGroup = sender.endsWith('@g.us');
+        if (!text.trim() && !activeImageMsg) return;
 
         if (isGroup) {
-            const contextInfo =
-                msg.message?.extendedTextMessage?.contextInfo ||
-                msg.message?.imageMessage?.contextInfo ||
-                msg.message?.videoMessage?.contextInfo ||
-                {};
-
             const mentionedJids = contextInfo.mentionedJid || [];
             const botNumber = sock.user.id.split(':')[0].replace(/\D/g, '');
             const botLidNumber = sock.user.lid
@@ -158,7 +178,8 @@ async function startBot() {
                 mentionedJids,
                 participant: contextInfo.participant,
                 text,
-                hasImage: Boolean(imageMsg),
+                hasImage: Boolean(activeImageMsg),
+                imageSource: directImageMsg ? 'direct' : quotedImageMsg ? 'quoted' : 'none',
             });
 
             const isTagged = mentionedJids.some((jid) => {
@@ -177,7 +198,7 @@ async function startBot() {
 
         let cleanText = text.replace(/@\d+/g, '').trim();
         if (!cleanText) {
-            cleanText = imageMsg
+            cleanText = activeImageMsg
                 ? 'Jelaskan isi gambar ini dengan jelas dan singkat.'
                 : 'Halo, ada yang bisa dibantu?';
         }
@@ -273,7 +294,7 @@ async function startBot() {
         }
 
         // Catat aktivitas & XP user (tanpa memanggil Gemini jika hanya cek perintah)
-        const activity = recordActivity(msg, 10, 15000, Boolean(imageMsg));
+        const activity = recordActivity(msg, 10, 15000, Boolean(activeImageMsg));
         const currentUser = activity?.user;
         const currentRole = getUserRole(msg);
 
@@ -377,19 +398,12 @@ async function startBot() {
             return;
         }
 
-        // Helper ambil target ID dari reply, @mention, atau argumen angka
-        const replyContext =
-            msg.message?.extendedTextMessage?.contextInfo ||
-            msg.message?.imageMessage?.contextInfo ||
-            msg.message?.videoMessage?.contextInfo ||
-            {};
-
-        const quotedId = String(replyContext.participant || '')
+        const quotedId = String(contextInfo.participant || '')
             .split('@')[0]
             .split(':')[0]
             .replace(/\D/g, '');
 
-        const mentionedIds = (replyContext.mentionedJid || [])
+        const mentionedIds = (contextInfo.mentionedJid || [])
             .map((jid) => jid.split('@')[0].split(':')[0].replace(/\D/g, ''))
             .filter(Boolean);
 
@@ -521,18 +535,24 @@ async function startBot() {
         try {
             await sock.sendPresenceUpdate('composing', sender);
 
-            if (imageMsg) {
+            if (activeImageMsg && downloadableImageMessage) {
                 const buffer = await downloadMediaMessage(
-                    msg,
+                    downloadableImageMessage,
                     'buffer',
                     {},
                     { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
                 );
 
+                console.log('DEBUG IMAGE BUFFER:', {
+                    source: directImageMsg ? 'direct' : 'quoted',
+                    byteLength: buffer?.length || 0,
+                    mimeType: activeImageMsg.mimetype,
+                });
+
                 userParts.push({
                     inlineData: {
                         data: buffer.toString('base64'),
-                        mimeType: imageMsg.mimetype || 'image/jpeg',
+                        mimeType: activeImageMsg.mimetype || 'image/jpeg',
                     },
                 });
             }
@@ -570,7 +590,7 @@ async function startBot() {
                 totalTokenCount: usage?.totalTokenCount,
             });
 
-            const historyUserText = imageMsg ? `[Gambar] ${cleanText}` : cleanText;
+            const historyUserText = activeImageMsg ? `[Gambar] ${cleanText}` : cleanText;
             const updatedHistory = [
                 ...prevHistory,
                 { role: 'user', parts: [{ text: historyUserText }] },
